@@ -39,34 +39,20 @@ This project simulates realistic UK driving conditions — **city**, **motorway*
 to analyse key performance signals such as **speed**, **RPM**, **throttle**, **coolant temperature**,  
 **fuel efficiency**, and **CO₂ output**.
 
-**Features include:**
-- 📍 Trip replay maps with GPS data  
-- 🤖 Machine learning–based anomaly detection (Isolation Forest)  
-- 📊 Rolling efficiency and CO₂ insights with real-time metrics  
-
-**Tech Stack:** `Python • Streamlit • Pandas • Scikit-Learn • PyDeck`
+Readings are sorted by UTC time. Trips split when movement resumes after five idle minutes.
+Flags use speed changes and coolant thresholds.
 """)
 
-st.divider()
-@st.cache_data
-def load_default():
-    for cand in [Path("data/car_performance_v2.csv"), Path("data/car_performance.csv")]:
-        if cand.exists():
-            df = pd.read_csv(cand)
-            break
-    else:
-        st.error("No CSV found. Run generate_sample_data_v2.py or upload your own.")
-        st.stop()
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    return df.dropna(subset=["timestamp"]).sort_values("timestamp")
-
+from telemetry import clean, add_trips
 uploaded = st.file_uploader("Upload CSV", type=["csv"])
-if uploaded:
-    df = pd.read_csv(uploaded)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["timestamp"]).sort_values("timestamp")
-else:
-    df = load_default()
+try:
+    raw = pd.read_csv(uploaded if uploaded is not None else Path("data/car_performance_v2.csv"))
+    df = clean(raw)
+except ValueError as exc:
+    st.error(str(exc))
+    st.stop()
+st.caption(f"{len(df)} usable readings · {len(raw)-len(df)} excluded or superseded")
+df = df[["timestamp","speed_kmh","rpm","throttle_pct","coolant_c","distance_km_cum","fuel_l_cum"]].copy()
 
 # if v1 data, derive basics
 if "distance_km" not in df.columns and "distance_km_cum" in df.columns:
@@ -83,11 +69,15 @@ if "driver_score" not in df.columns:
     raw = 100 - (np.abs(accel)/2 + thr_diff/3)
     df["driver_score"] = raw.clip(0, 100)
 
+df["mpg_uk_roll15"] = df.set_index("timestamp").inst_mpg_uk.rolling("15min").mean().to_numpy()
 # ==== Filters ====
 st.sidebar.header("Filters")
 min_t, max_t = df["timestamp"].min(), df["timestamp"].max()
-start_date, end_date = st.sidebar.date_input("Date range", [min_t.date(), max_t.date()])
-mask = df["timestamp"].between(pd.to_datetime(start_date), pd.to_datetime(end_date) + pd.Timedelta(days=1))
+dates = st.sidebar.date_input("Date range", [min_t.date(), max_t.date()])
+if len(dates) != 2:
+    st.stop()
+start_date, end_date = dates
+mask = df["timestamp"].between(pd.to_datetime(start_date), pd.to_datetime(end_date) + pd.Timedelta(days=1), inclusive='left')
 df_f = df.loc[mask].copy()
 if df_f.empty:
     st.info("No data for that range."); st.stop()
@@ -96,26 +86,6 @@ use_uk = st.sidebar.toggle("Use UK units (mph, miles, UK MPG)", value=True)
 df_disp = to_uk(df_f) if use_uk else df_f.copy()
 
 # ==== Trip segmentation (idle ≥5 min splits trips) ====
-def add_trips(d):
-    d = d.copy()
-    idle = d["speed_kmh"] < 1e-6
-    blocks = (idle.rolling(5, min_periods=5).sum() >= 5)  # 5 consecutive minutes idle
-    # increment trip id when coming out of a long idle block
-    trip_id = 0
-    trip_ids = []
-    idle_count = 0
-    was_idle_block = False
-    for i, v in enumerate(idle):
-        idle_count = idle_count + 1 if v else 0
-        if (not v) and (was_idle_block or idle_count >= 5):
-            trip_id += 1
-            was_idle_block = False
-        if idle_count >= 5:
-            was_idle_block = True
-        trip_ids.append(trip_id)
-    d["trip_id"] = trip_ids
-    return d
-
 df_disp = add_trips(df_disp)
 
 # ==== KPIs (window) ====
@@ -175,13 +145,15 @@ trip_agg = (df_disp.groupby("trip_id", as_index=False)
                  end=("timestamp","max"),
                  miles=("distance_miles","sum") if "distance_miles" in df_disp else ("distance_km","sum"),
                  fuel_gal=("fuel_uk_gal","sum") if "fuel_uk_gal" in df_disp else ("fuel_l","sum"),
-                 avg_mpg=("inst_mpg_uk","mean"),
+                 
                  avg_speed=("speed_mph","mean") if "speed_mph" in df_disp else ("speed_kmh","mean"),
                  driver_score=("driver_score","mean")))
+factor = 1 if "distance_miles" in df_disp else KM_TO_MILES * L_PER_UK_GAL
+trip_agg["mpg_uk"] = trip_agg.miles * factor / trip_agg.fuel_gal.replace(0, np.nan)
 # fix labels if metric
 if "distance_miles" not in df_disp:
     trip_agg = trip_agg.rename(columns={"miles":"km", "fuel_gal":"fuel_l", "avg_speed":"avg_speed_kmh"})
-st.dataframe(trip_agg, use_container_width=True)
+st.dataframe(trip_agg, width="stretch")
 
 # ==== Anomalies ====
 st.subheader("Anomalies")
@@ -195,6 +167,6 @@ if not speed_jumps.empty: notes.append(f"Speed jumps >{jump} {('mph' if speed_co
 st.write("• " + " | ".join(notes) if notes else "No anomalies detected.")
 
 with st.expander("Preview data"):
-    st.dataframe(df_disp.head(200), use_container_width=True)
+    st.dataframe(df_disp.head(200), width="stretch")
 
 st.caption("UK units, realistic trips, rolling MPG, CO₂ estimate, driver score, and trip segmentation.")
